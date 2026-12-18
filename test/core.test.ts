@@ -373,6 +373,11 @@ test("configuration resolves zero-config routing without a router block", () => 
   })
 })
 
+test("configuration defaults the System One timeout to survive a cold start", () => {
+  assert.equal(options().decision.timeoutMs, 30_000)
+  assert.equal(options({ decision: { timeoutMs: 45_000 } }).decision.timeoutMs, 45_000)
+})
+
 test("configuration clamps routing safety margin and quota refresh window", () => {
   const clamped = resolveOptions({
     routing: { models: { safetyMargin: 5, quota: { refreshSeconds: 1 } } },

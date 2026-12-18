@@ -410,7 +410,7 @@ If you use a local or otherwise unauthenticated System One-compatible endpoint:
     "model": "jev-1.13-free",
     "apiKeyEnv": "OPENCODE_API_KEY",
     "requireAuth": true,
-    "timeoutMs": 8000,
+    "timeoutMs": 30000,
     "retries": 1
   }
 }
