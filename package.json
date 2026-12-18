@@ -1,7 +1,7 @@
 {
   "name": "opencode-classifier-plugin",
   "version": "2.0.0",
-  "description": "Jev-powered zero-config subscription model routing with live quota awareness, agent routing, and context filtering for OpenCode.",
+  "description": "Jev-powered zero-config subscription model routing with live quota awareness, V1 permission Auto Mode, agent routing, and context filtering for OpenCode.",
   "type": "module",
   "license": "MIT",
   "exports": {

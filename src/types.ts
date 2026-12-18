@@ -78,6 +78,24 @@ export interface ModelRoutingOptions {
   }
 }
 
+export interface AutoModeOptions {
+  enabled?: boolean
+  onError?: "ask" | "preserve"
+  commandRules?: {
+    ask?: string[]
+    deny?: string[]
+  }
+  thresholds?: {
+    autoAllow?: number
+    projectChange?: number
+    reversibleAllow?: number
+    riskAsk?: number
+    deny?: number
+  }
+  allowReversibleProjectChanges?: boolean
+  denyHighRisk?: boolean
+}
+
 export interface DomainRoutingOptions {
   enabled?: boolean
   minimumProbability?: number
@@ -135,6 +153,8 @@ export interface PrivacyOptions {
   maxStateChars?: number
   maxPromptChars?: number
   maxEvidenceChars?: number
+  maxResourceChars?: number
+  includePermissionMetadata?: boolean
 }
 
 export interface PluginOptions {
@@ -147,6 +167,7 @@ export interface PluginOptions {
   logFile?: string
   decision?: DecisionOptions
   routing?: RoutingOptions
+  autoMode?: AutoModeOptions
   context?: ContextOptions
   privacy?: PrivacyOptions
 }
@@ -172,6 +193,17 @@ export interface ResolvedOptions {
       minimumProbability: number
       byDomain: Record<string, string>
     }
+  }
+  autoMode: {
+    enabled: boolean
+    onError: "ask" | "preserve"
+    commandRules: {
+      ask: string[]
+      deny: string[]
+    }
+    thresholds: Required<NonNullable<AutoModeOptions["thresholds"]>>
+    allowReversibleProjectChanges: boolean
+    denyHighRisk: boolean
   }
   /** Each `enabled` already includes its group switch. */
   context: {
@@ -231,6 +263,19 @@ export interface RouteClassification {
   domain?: string
   domainProbability?: number
   research: number
+}
+
+export interface PermissionSignals {
+  readOnly: number
+  modifiesProjectFiles: number
+  outsideWorkspace: number
+  destructive: number
+  reversible: number
+  changesVcsHistory: number
+  executesDownloadedCode: number
+  externalSideEffect: number
+  sensitiveData: number
+  privilegeEscalation: number
 }
 
 export interface SessionRuntimeState {

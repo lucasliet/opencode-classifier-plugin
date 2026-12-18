@@ -11,15 +11,18 @@ import {
   VIRTUAL_PROVIDER_NAME,
   formatModelRef,
   resolveOptions,
+  safeJson,
   sameModelRef,
   truncate,
 } from "./config.ts"
 import { JevClient } from "./jev.ts"
 import {
+  classifyPermission,
   classifyRoute,
   requirementsFromRoute,
 } from "./classifier.ts"
 import type { TaskRequirementsInput } from "./classifier.ts"
+import { decidePermission } from "./permission.ts"
 import { filterLargeToolContext } from "./context.ts"
 import {
   createSessionState,
@@ -93,13 +96,14 @@ export interface V1PluginInternals {
  * @returns The V1 hook implementation.
  */
 export async function OpenCodeClassifierPlugin(
-  _input: PluginInput,
+  { client, directory, serverUrl }: PluginInput,
   rawOptions?: PluginOptions,
   internals?: V1PluginInternals,
 ): Promise<Hooks> {
   const options = resolveOptions(rawOptions)
   const jev = new JevClient(options)
   const sessions = new Map<string, SessionRuntimeState>()
+  const permissionRequests = new Set<string>()
   const contextFilterCache = new Map<string, string | undefined>()
 
   // Trace goes to a file because stderr is interleaved into the TUI and
@@ -353,9 +357,110 @@ export async function OpenCodeClassifierPlugin(
       }
     },
 
+    "permission.ask": async (input, output) => {
+      if (!options.autoMode.enabled || output.status !== "ask") return
+
+      try {
+        const metadata = options.privacy.includePermissionMetadata
+          ? input.metadata
+          : undefined
+        const request = {
+          action: input.type,
+          resources: stringList(input.pattern),
+          ...(metadata ? { metadata } : {}),
+        }
+        trace("permission.ask received", {
+          action: request.action,
+          status: output.status,
+        })
+        const signals = await classifyPermission(jev, options, request)
+
+        const decision = decidePermission(output.status, signals, options, request)
+        trace("permission.ask evaluated", {
+          action: request.action,
+          effect: decision.effect,
+        })
+        if (decision.effect === "allow") output.status = "allow"
+        if (decision.effect === "deny") output.status = "deny"
+      } catch (error) {
+        trace("permission.ask classification failed", {
+          error: errorMessage(error),
+        })
+        if (options.autoMode.onError === "ask") output.status = "ask"
+      }
+    },
+
     event: async ({ event }) => {
       const type = eventType(event)
       const properties = record(record(event).properties)
+
+      if (type === "permission.asked" || type === "permission.v2.asked") {
+        if (!options.autoMode.enabled) return
+
+        const requestID = stringValue(properties.id)
+        const sessionID = stringValue(properties.sessionID)
+        if (!requestID || !sessionID || permissionRequests.has(requestID)) return
+
+        permissionRequests.add(requestID)
+        const v2 = type === "permission.v2.asked"
+        trace("permission request received", {
+          requestID,
+          sessionID,
+          action: v2 ? properties.action : properties.permission,
+          host: describeReplyHost({ client, directory, serverUrl }),
+        })
+
+        try {
+          const metadata = options.privacy.includePermissionMetadata
+            ? record(properties.metadata)
+            : undefined
+          const request = {
+            action: (v2
+              ? stringValue(properties.action)
+              : stringValue(properties.permission)) ?? "unknown",
+            resources: stringList(v2 ? properties.resources : properties.patterns),
+            ...(metadata ? { metadata } : {}),
+          }
+          const signals = await classifyPermission(jev, options, request)
+
+          const decision = decidePermission("ask", signals, options, request)
+          trace("permission policy evaluated", {
+            requestID,
+            effect: decision.effect,
+          })
+          if (decision.effect === "allow") {
+            await replyToPermission(
+              { client, directory, serverUrl },
+              sessionID,
+              requestID,
+              "once",
+            )
+            trace("permission response sent", { requestID, reply: "once" })
+          } else if (decision.effect === "deny") {
+            await replyToPermission(
+              { client, directory, serverUrl },
+              sessionID,
+              requestID,
+              "reject",
+            )
+            trace("permission response sent", { requestID, reply: "reject" })
+          }
+        } catch (error) {
+          trace("permission classification failed", {
+            requestID,
+            error: errorMessage(error),
+          })
+          if (options.autoMode.onError === "ask") return
+        }
+        return
+      }
+
+      if (type === "permission.replied" || type === "permission.v2.replied") {
+        const requestID =
+          stringValue(properties.requestID) ?? stringValue(properties.permissionID)
+        if (requestID) permissionRequests.delete(requestID)
+        return
+      }
 
       if (type === "session.deleted") {
         const sessionID = eventSessionID(event)
@@ -379,6 +484,7 @@ export async function OpenCodeClassifierPlugin(
     dispose: async () => {
       disposeRouterRuntime()
       sessions.clear()
+      permissionRequests.clear()
       contextFilterCache.clear()
     },
   }
@@ -798,7 +904,154 @@ function stringValue(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined
 }
 
+function stringList(value: unknown): string[] {
+  if (typeof value === "string") return [value]
+  if (!Array.isArray(value)) return []
+  return value.filter((item): item is string => typeof item === "string")
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+interface PermissionReplyTarget {
+  client: unknown
+  directory: string | undefined
+  serverUrl: URL
+}
+
+interface HostPermissionResponder {
+  (input: {
+    requestID: string
+    reply: "once" | "reject"
+    directory: string | undefined
+  }): Promise<unknown>
+}
+
+interface HostSessionPermissionPoster {
+  (input: {
+    path: { id: string; permissionID: string }
+    body: { response: "once" | "always" | "reject" }
+    query?: { directory?: string }
+  }): Promise<unknown>
+}
+
+function hostPermissionResponder(client: unknown): HostPermissionResponder | undefined {
+  if (!client || typeof client !== "object") return undefined
+  const permission = (client as Record<string, unknown>).permission
+  if (!permission || typeof permission !== "object") return undefined
+  const reply = (permission as Record<string, unknown>).reply
+  if (typeof reply !== "function") return undefined
+  return (input) =>
+    (reply as (...args: unknown[]) => Promise<unknown>).call(permission, input)
+}
+
+function hostSessionPermissionPoster(
+  client: unknown,
+): HostSessionPermissionPoster | undefined {
+  if (!client || typeof client !== "object") return undefined
+  const post = (client as Record<string, unknown>)
+    .postSessionIdPermissionsPermissionId
+  if (typeof post !== "function") return undefined
+  return (input) =>
+    (post as (...args: unknown[]) => Promise<unknown>).call(client, input)
+}
+
+function throwIfSdkError(result: unknown): void {
+  if (!result || typeof result !== "object") return
+  const error = (result as Record<string, unknown>).error
+  if (error !== undefined && error !== null) {
+    throw new Error(safeJson(error, 500))
+  }
+}
+
+function describeReplyHost(target: PermissionReplyTarget): Record<string, unknown> {
+  const client = target.client
+  const keys =
+    client && typeof client === "object"
+      ? Object.keys(client as Record<string, unknown>).slice(0, 40)
+      : []
+  return {
+    serverUrl: String(target.serverUrl ?? "undefined"),
+    directory: target.directory ?? "undefined",
+    clientKeys: keys,
+    hasPermissionReply: Boolean(hostPermissionResponder(client)),
+    hasSessionPermissionPost: Boolean(hostSessionPermissionPoster(client)),
+  }
+}
+
+async function replyToPermission(
+  target: PermissionReplyTarget,
+  sessionID: string,
+  requestID: string,
+  reply: "once" | "reject",
+): Promise<void> {
+  // Prefer the host-provided SDK client: it carries the right base URL and
+  // credentials. This mirrors how the OpenCode TUI answers permissions
+  // itself in auto mode.
+  const failures: string[] = []
+  const responder = hostPermissionResponder(target.client)
+  if (responder) {
+    try {
+      await responder({
+        requestID,
+        reply,
+        directory: target.directory,
+      })
+      return
+    } catch (error) {
+      failures.push(`client: ${errorMessage(error)}`)
+    }
+  } else {
+    failures.push("client: unavailable")
+  }
+
+  // Classic server-plugin API from @opencode-ai/sdk: the host client is
+  // already pointed at the right server with credentials.
+  const poster = hostSessionPermissionPoster(target.client)
+  if (poster) {
+    try {
+      const result = await poster({
+        path: { id: sessionID, permissionID: requestID },
+        body: { response: reply },
+        ...(target.directory ? { query: { directory: target.directory } } : {}),
+      })
+      throwIfSdkError(result)
+      return
+    } catch (error) {
+      failures.push(`sdk: ${errorMessage(error)}`)
+    }
+  } else {
+    failures.push("sdk: unavailable")
+  }
+
+  // Fallback when the host client is unavailable: raw HTTP. Prefer the v2
+  // session-scoped endpoint since the server resolves the workspace from
+  // the session, while the legacy experimental route depends on optional
+  // directory/workspace query params the permission event does not carry.
+  const paths = [
+    `/api/session/${encodeURIComponent(sessionID)}/permission/${encodeURIComponent(requestID)}/reply`,
+    `/permission/${encodeURIComponent(requestID)}/reply`,
+  ]
+
+  const statuses: number[] = []
+  for (const path of paths) {
+    let response: Response
+    try {
+      response = await fetch(new URL(path, target.serverUrl), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ reply }),
+      })
+    } catch (error) {
+      failures.push(`${path}: ${errorMessage(error)}`)
+      continue
+    }
+    if (response.ok) return
+    statuses.push(response.status)
+  }
+
+  throw new Error(
+    `opencode-classifier-plugin: OpenCode permission reply failed (${failures.join("; ")}; HTTP ${statuses.join("/")}).`,
+  )
+}

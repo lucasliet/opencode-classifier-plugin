@@ -7,6 +7,7 @@ The plugin provides:
 
 - a selectable **jev model router / Auto (Jev)** model in `/models`;
 - zero-config subscription model routing driven by live quota;
+- Jev-based permission Auto Mode on OpenCode 1.18 (V2 has native permissions);
 - agent routing;
 - large tool-output context filtering;
 - skill and MCP selection: only what Jev picks for the task is described to
@@ -22,15 +23,19 @@ switch.
 |---|---|---|---|
 | `routing` | Subscription model routing (Auto (Jev), quota, failover) | `routing.models.enabled` | on |
 | `routing` | Agent routing by domain | `routing.agents.enabled` | off |
+| `autoMode` | Permission Auto Mode (V1 only) | `autoMode.enabled` | on |
 | `context` | Large tool-output filtering | `context.toolOutput.enabled` | on |
 | `context` | Skill and MCP selection (V2) | `context.capabilities.enabled` | on |
 
 `routing.enabled` and `context.enabled` are the group switches (default on).
-Debug logging is separate: see [Debug log](#debug-log).
+`autoMode` only applies to OpenCode 1.18; OpenCode V2 resolves permissions
+natively and ignores it. Debug logging is separate: see
+[Debug log](#debug-log).
 
 ```json
 {
   "routing": { "enabled": false },
+  "autoMode": { "enabled": false },
   "context": { "enabled": false }
 }
 ```
@@ -48,9 +53,10 @@ V1 (>= 1.18.29): server()    via @opencode-ai/plugin
 
 On V2 the plugin uses native primitives (`session.hook("prompt"/"context")`,
 `session.switchModel`/`switchAgent`, `provider.transform`). On V1 it uses the
-classic hooks (`chat.message`, `event`, the experimental transforms) plus the
-SDK reply workaround. Pure decision logic (Jev client, classifier, context
-filter) is shared.
+classic hooks (`permission.ask`, `chat.message`, `event`, the experimental
+transforms) plus the SDK reply workaround. Pure decision logic (Jev client,
+classifier, permission policy, context filter) is shared, but permission Auto
+Mode is only wired on V1: V2 permissions are handled natively by OpenCode.
 
 If your installed OpenCode reports a 1.18 version, you do not need to install a different binary for this plugin:
 
@@ -420,6 +426,91 @@ The System One client:
 - retries network errors, timeouts, HTTP 408, HTTP 429, and HTTP 5xx;
 - does not automatically retry definitive HTTP 4xx responses.
 
+## Permission Auto Mode (V1 only)
+
+Auto Mode is wired only on OpenCode 1.18. On V2, OpenCode evaluates permissions
+itself; the plugin does not inspect or answer permission requests and
+`autoMode` options have no effect there.
+
+OpenCode 1.18 emits real pending requests as `permission.asked` events. The
+plugin observes that host event and replies through the matching server endpoint
+before the user responds.
+
+The plugin classifies each request and then:
+
+- Jev/local policy says **allow** -> sends `once`;
+- Jev classifies a request as high-risk -> does not reply, so a human can approve or reject it;
+- policy says **ask** -> does not reply, so the normal OpenCode permission UI remains in control;
+- classifier unavailable -> does not reply, so the user is asked.
+
+An OpenCode permission configured as `allow` or `deny` is final. Auto Mode is
+only invoked for requests that resolve to `ask`; explicit effects are preserved
+without contacting Jev. Before Jev evaluates an unresolved shell request, Auto
+Mode applies command boundaries. This mirrors Claude Code's documented
+precedence for explicit rules: a matching `deny` rule escalates to human
+approval, a matching `ask` rule keeps the host permission prompt, and Jev
+classifies only requests that remain. Commands that attempt critical system
+destruction, such as `rm -rf /`, filesystem formatting, power control, or
+writing directly to `/dev`, always require human approval. Auto Mode never
+denies: it either approves or leaves the request for the user to approve.
+
+`commandRules` accepts exact command strings or a single trailing `*` prefix. For example, `git push *` matches both `git push` and `git push origin main`; it does not match `git -C repo push`. Use specific rules rather than broad shell wildcards. Only `commandRules.deny` is a final rejection; a Jev high-risk classification never prevents a human from approving the pending request.
+
+Do not enable OpenCode's separate blanket auto-accept mode if you want Jev to make these decisions; blanket auto-accept can answer the request before the classifier.
+
+`autoMode.onError: "ask"` changes the legacy hook fallback to `ask`. With the
+real 1.18 event flow, both `ask` and `preserve` leave the pending host request
+unanswered: the event contains no prior policy result to preserve, and replying
+would be fail-open. Use `ask` in OpenCode 1.18 configurations.
+
+Signals include:
+
+- read-only;
+- modifies project;
+- outside workspace;
+- destructive;
+- reversible;
+- changes VCS history;
+- executes downloaded code;
+- external side effect;
+- sensitive data;
+- privilege escalation.
+
+Example:
+
+```json
+{
+  "autoMode": {
+    "enabled": true,
+    "onError": "ask",
+    "commandRules": {
+      "ask": [
+        "git push *",
+        "npm publish"
+      ],
+      "deny": [
+        "git push --force *"
+      ]
+    },
+    "allowReversibleProjectChanges": true,
+    "denyHighRisk": false,
+    "thresholds": {
+      "autoAllow": 0.8,
+      "projectChange": 0.6,
+      "reversibleAllow": 0.88,
+      "riskAsk": 0.45,
+      "deny": 0.65
+    }
+  }
+}
+```
+
+The external Claude Code classifier is not public, so exact model-level parity is not possible. This plugin implements its documented, observable contract through deterministic rule precedence, protected destructive commands, Jev classification, and fail-closed fallback to the normal OpenCode prompt.
+
+Configure potentially sensitive actions as `ask` if you want Jev Auto Mode to
+evaluate them. Explicit OpenCode `allow` and `deny` effects are never converted
+to another effect.
+
 ## Agent routing
 
 Agent routing lives in the routing group next to model routing. It has its
@@ -540,7 +631,7 @@ messages (`The available skills have changed...`) are not narrowed.
 
 ## Failure triage, loop controller, and post-action verification
 
-These features were removed. The plugin no longer observes tool results, classifies failures, maintains a per-task loop state machine, blocks tool execution, or gates mutations behind verification. It provides routing and context filtering only.
+These features were removed. The plugin no longer observes tool results, classifies failures, maintains a per-task loop state machine, blocks tool execution, or gates mutations behind verification. It provides routing, permission Auto Mode (V1 only), and context filtering only.
 
 ## Privacy
 
@@ -551,7 +642,9 @@ Default:
   "privacy": {
     "maxStateChars": 24000,
     "maxPromptChars": 8000,
-    "maxEvidenceChars": 12000
+    "maxEvidenceChars": 12000,
+    "maxResourceChars": 4000,
+    "includePermissionMetadata": false
   }
 }
 ```
@@ -561,6 +654,8 @@ The plugin does not proactively send the entire repository or entire conversatio
 Potentially transmitted data:
 
 - bounded current prompt for routing;
+- permission action and patterns (V1 only);
+- permission metadata only when explicitly enabled (V1 only);
 - bounded failure evidence;
 - bounded validation evidence;
 - bounded chunks of large tool output selected for relevance classification;
@@ -673,6 +768,7 @@ opencode-classifier-plugin/
 │   ├── config.ts
 │   ├── jev.ts
 │   ├── classifier.ts
+│   ├── permission.ts
 │   ├── context.ts
 │   ├── runtime.ts
 │   ├── trace.ts
@@ -731,6 +827,9 @@ opencode-classifier-plugin/
   engages for the virtual `Auto (Jev)` model (or the global default when it
   is the virtual model and no dispatch has been observed yet).
 - The model router is selectable in the normal `/models` UI.
+- V1 only: permission Auto Mode is wired through the `permission.ask` hook and
+  the `permission.asked` event. V2 uses OpenCode's native permission
+  evaluation instead, and the plugin ignores `autoMode` there.
 - V1 only: the model inventory is read from the merged configuration, because
   the public 1.18 plugin API exposes no host model catalog.
 - V1 only: ChatGPT/Codex routes are excluded, because OAuth connections cannot
