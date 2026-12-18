@@ -9,12 +9,10 @@ import {
 } from "./config.ts"
 import { JevClient } from "./jev.ts"
 import {
-  classifyPermission,
   classifyRoute,
   requirementsFromRoute,
 } from "./classifier.ts"
 import type { TaskRequirementsInput } from "./classifier.ts"
-import { decidePermission } from "./permission.ts"
 import { filterLargeToolContext } from "./context.ts"
 import { judgeCapabilities } from "./capabilities/judge.ts"
 import { createCapabilitySelector } from "./capabilities/selection.ts"
@@ -50,10 +48,6 @@ import type {
 
 type V2Context = Plugin.Context
 
-/** Permission evaluations stay valid briefly; repeated commands skip Jev. */
-const PERMISSION_CACHE_TTL_MS = 45_000
-const PERMISSION_CACHE_MAX_ENTRIES = 256
-
 /**
  * Longest a prompt may wait on the quota binary before it routes on `unknown`
  * pools. A prompt must never sit on a CLI run; the background interval and the
@@ -83,42 +77,6 @@ type LedgerFactory = (options: QuotaLedgerOptions) => QuotaLedger
 
 interface V2SetupOverrides {
   readonly createLedger?: LedgerFactory
-}
-
-interface CachedPermission {
-  effect: "allow" | "ask" | "deny"
-  message?: string
-  expires: number
-}
-
-function permissionCacheKey(action: string, resources: readonly string[]): string {
-  return `${action}\u0000${resources.join("\u0000")}`
-}
-
-function readPermissionCache(
-  cache: Map<string, CachedPermission>,
-  key: string,
-): CachedPermission | undefined {
-  const entry = cache.get(key)
-  if (!entry) return undefined
-  if (entry.expires <= Date.now()) {
-    cache.delete(key)
-    return undefined
-  }
-  return entry
-}
-
-function writePermissionCache(
-  cache: Map<string, CachedPermission>,
-  key: string,
-  entry: CachedPermission,
-): void {
-  cache.set(key, entry)
-  while (cache.size > PERMISSION_CACHE_MAX_ENTRIES) {
-    const oldest = cache.keys().next().value
-    if (typeof oldest !== "string") break
-    cache.delete(oldest)
-  }
 }
 
 function isVirtualModel(model: { providerID?: unknown; id?: unknown }): boolean {
@@ -249,7 +207,6 @@ function unrefTimer(timer: unknown): void {
  * V2 setup for OpenCode >= 2. Implements the same product behavior as the
  * v1 adapter (src/v1.ts) through native V2 primitives:
  *
- * - permission Auto Mode via `permission.hook("evaluate")`;
  * - zero-config model routing via `session.hook("prompt")`: classify the
  *   task, discover subscription models from the live host catalog, prove the
  *   subscriptions through the connection gate, and dispatch the selector's
@@ -273,7 +230,6 @@ export async function setupV2(
   const trace = createTracer(options)
   const jev = new JevClient(options)
   const sessions = new Map<string, SessionRuntimeState>()
-  const permissionCache = new Map<string, CachedPermission>()
   const contextFilterCache = new Map<string, string | undefined>()
   const capabilitySelector = createCapabilitySelector(
     (task, candidates) => judgeCapabilities(jev, options, task, candidates),
@@ -413,53 +369,6 @@ export async function setupV2(
       trace("v2 virtual provider failed", { error: errorMessage(error) })
     }
   }
-
-  await ctx.permission.hook("evaluate", async (event) => {
-    if (!options.autoMode.enabled || event.effect !== "ask") return
-
-    const action = event.action
-    const resources = [...event.resources]
-    const request = {
-      action,
-      resources,
-      ...(options.privacy.includePermissionMetadata && event.metadata
-        ? { metadata: event.metadata as Record<string, unknown> }
-        : {}),
-    }
-    trace("v2 permission received", { action, effect: event.effect })
-
-    const cacheKey = permissionCacheKey(action, resources)
-    const cached = readPermissionCache(permissionCache, cacheKey)
-    if (cached) {
-      trace("v2 permission cache hit", { action, effect: cached.effect })
-      event.effect = cached.effect
-      if (cached.message !== undefined) event.message = cached.message
-      return
-    }
-
-    try {
-      const signals = await classifyPermission(jev, options, request)
-      const decision = decidePermission(event.effect, signals, options, request)
-      trace("v2 permission evaluated", { action, effect: decision.effect })
-
-      const entry: CachedPermission = {
-        effect: decision.effect,
-        expires: Date.now() + PERMISSION_CACHE_TTL_MS,
-      }
-      if (decision.effect !== "allow") entry.message = decision.reason
-      writePermissionCache(permissionCache, cacheKey, entry)
-
-      event.effect = decision.effect
-      if (decision.effect !== "allow") event.message = decision.reason
-    } catch (error) {
-      // Fail-safe: leave the configured effect untouched so OpenCode follows
-      // its normal prompt path. Never blanket allow on error.
-      trace("v2 permission classification failed", {
-        action,
-        error: errorMessage(error),
-      })
-    }
-  })
 
   await ctx.session.hook("prompt", async (event) => {
     const sessionID = event.sessionID

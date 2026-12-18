@@ -49,28 +49,6 @@
             }
           }
         },
-        "autoMode": {
-          "enabled": true,
-          "onError": "ask",
-          "commandRules": {
-            "ask": [
-              "git push *",
-              "npm publish"
-            ],
-            "deny": [
-              "git push --force *"
-            ]
-          },
-          "allowReversibleProjectChanges": true,
-          "denyHighRisk": false,
-          "thresholds": {
-            "autoAllow": 0.8,
-            "projectChange": 0.6,
-            "reversibleAllow": 0.88,
-            "riskAsk": 0.45,
-            "deny": 0.65
-          }
-        },
         "context": {
           // Group switch: false turns off tool-output filtering and skill/MCP selection together.
           "enabled": true,
@@ -95,9 +73,7 @@
         "privacy": {
           "maxStateChars": 24000,
           "maxPromptChars": 8000,
-          "maxEvidenceChars": 12000,
-          "maxResourceChars": 4000,
-          "includePermissionMetadata": false
+          "maxEvidenceChars": 12000
         }
       }
     }

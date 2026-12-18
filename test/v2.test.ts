@@ -13,7 +13,6 @@ import type {
 } from "../src/routing/contracts.ts"
 
 interface HookCalls {
-  permission: Array<(event: any) => Promise<void> | void>
   prompt: Array<(event: any) => Promise<void> | void>
   context: Array<(event: any) => Promise<void> | void>
   retry: Array<(event: any) => Promise<void> | void>
@@ -25,7 +24,6 @@ interface MockContext {
   switchedModels: unknown[]
   switchedAgents: unknown[]
   addedProviders: unknown[]
-  permissionRequests: unknown[]
   emit: (event: Record<string, unknown>) => Promise<void>
 }
 
@@ -54,11 +52,10 @@ function mockContext(
   sessionModel: { providerID: string; id: string } | undefined = undefined,
   scenario: MockScenario = {},
 ): MockContext {
-  const hooks: HookCalls = { permission: [], prompt: [], context: [], retry: [] }
+  const hooks: HookCalls = { prompt: [], context: [], retry: [] }
   const switchedModels: unknown[] = []
   const switchedAgents: unknown[] = []
   const addedProviders: unknown[] = []
-  const permissionRequests: unknown[] = []
   const pendingEvents: Record<string, unknown>[] = []
   const stored = new Map<string, unknown>()
   let drain: (() => void) | undefined = undefined
@@ -76,13 +73,7 @@ function mockContext(
       },
     },
     permission: {
-      async hook(_name: string, callback: (event: any) => Promise<void> | void) {
-        hooks.permission.push(callback)
-        return { dispose: async () => {} }
-      },
-      async reply(input: unknown) {
-        permissionRequests.push(input)
-      },
+      async reply() {},
     },
     session: {
       async hook(
@@ -175,7 +166,6 @@ function mockContext(
     switchedModels,
     switchedAgents,
     addedProviders,
-    permissionRequests,
     emit,
   }
 }
@@ -403,27 +393,6 @@ function routeResponse(
   return { answers }
 }
 
-function permissionResponse(overrides: Record<string, number> = {}) {
-  const values: Record<string, number> = {
-    read_only: 0.99,
-    modifies_project: 0.01,
-    outside_workspace: 0.01,
-    destructive: 0.01,
-    reversible: 0.99,
-    changes_vcs_history: 0.01,
-    executes_downloaded_code: 0.01,
-    external_side_effect: 0.01,
-    sensitive_data: 0.01,
-    privilege_escalation: 0.01,
-    ...overrides,
-  }
-  return {
-    answers: Object.fromEntries(
-      Object.entries(values).map(([key, noul]) => [key, { type: "noul", noul }]),
-    ),
-  }
-}
-
 async function withFetch<T>(
   handler: typeof fetch,
   run: () => Promise<T>,
@@ -434,22 +403,6 @@ async function withFetch<T>(
     return await run()
   } finally {
     globalThis.fetch = original
-  }
-}
-
-function evaluateEvent(overrides: Record<string, unknown> = {}): {
-  sessionID: string
-  action: string
-  resources: string[]
-  effect: "ask"
-  message?: string
-} {
-  return {
-    sessionID: "ses_1",
-    action: "bash",
-    resources: ["git status"],
-    effect: "ask",
-    ...overrides,
   }
 }
 
@@ -470,91 +423,6 @@ test("v2 registers the virtual router provider", async () => {
   assert.equal(added.models[0]?.name, "Auto (Jev)")
 })
 
-test("v2 permission hook allows safe commands and caches the decision", async () => {
-  const mock = mockContext(pluginOptions())
-  let jevCalls = 0
-  await withFetch(
-    (async () => {
-      jevCalls += 1
-      return new Response(JSON.stringify(permissionResponse()), { status: 200 })
-    }) as typeof fetch,
-    async () => {
-      await setupV2(mock.ctx)
-      assert.equal(mock.hooks.permission.length, 1)
-
-      const first = evaluateEvent()
-      await mock.hooks.permission[0]?.(first)
-      assert.equal(first.effect, "allow")
-
-      const second = evaluateEvent()
-      await mock.hooks.permission[0]?.(second)
-      assert.equal(second.effect, "allow")
-      assert.equal(jevCalls, 1)
-    },
-  )
-})
-
-test("v2 permission hook preserves explicit host effects without calling Jev", async () => {
-  const mock = mockContext(pluginOptions())
-  let jevCalls = 0
-  await withFetch(
-    (async () => {
-      jevCalls += 1
-      return new Response(JSON.stringify(permissionResponse()), { status: 200 })
-    }) as typeof fetch,
-    async () => {
-      await setupV2(mock.ctx)
-
-      const allowed = evaluateEvent({ effect: "allow" })
-      await mock.hooks.permission[0]?.(allowed)
-      assert.equal(allowed.effect, "allow")
-      assert.equal(allowed.message, undefined)
-      assert.equal(jevCalls, 0)
-
-      const denied = evaluateEvent({ effect: "deny" })
-      await mock.hooks.permission[0]?.(denied)
-      assert.equal(denied.effect, "deny")
-      assert.equal(denied.message, undefined)
-      assert.equal(jevCalls, 0)
-
-      const unresolved = evaluateEvent()
-      await mock.hooks.permission[0]?.(unresolved)
-      assert.equal(unresolved.effect, "allow")
-      assert.equal(jevCalls, 1)
-    },
-  )
-})
-
-test("v2 permission hook keeps risky commands as ask with a reason", async () => {
-  const mock = mockContext(pluginOptions())
-  await withFetch(
-    (async () =>
-      new Response(JSON.stringify(permissionResponse({ destructive: 0.99 })), {
-        status: 200,
-      })) as typeof fetch,
-    async () => {
-      await setupV2(mock.ctx)
-      const event = evaluateEvent({ resources: ["rm -rf /tmp/probe"] })
-      await mock.hooks.permission[0]?.(event)
-      assert.equal(event.effect, "ask")
-      assert.match(String(event.message ?? ""), /risk|approval|confidence/i)
-    },
-  )
-})
-
-test("v2 permission hook leaves the effect untouched when Jev fails", async () => {
-  const mock = mockContext(pluginOptions())
-  await withFetch(
-    (async () => new Response("boom", { status: 500 })) as typeof fetch,
-    async () => {
-      await setupV2(mock.ctx)
-      const event = evaluateEvent()
-      await mock.hooks.permission[0]?.(event)
-      assert.equal(event.effect, "ask")
-      assert.equal(event.message, undefined)
-    },
-  )
-})
 
 test("v2 prompt hook routes a virtual session to a subscription model with a variant", async () => {
   const mock = mockContext(pluginOptions())

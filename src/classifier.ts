@@ -1,13 +1,12 @@
 import type {
   JevQuestion,
-  PermissionSignals,
   ResolvedOptions,
   RouteClassification,
 } from "./types.ts"
 import type { CapabilityTier, TaskRequirements } from "./routing/contracts.ts"
 import { EFFORT_ORDER } from "./routing/contracts.ts"
 import { choice, JevClient, noul } from "./jev.ts"
-import { safeJson, truncate } from "./config.ts"
+import { truncate } from "./config.ts"
 
 /**
  * Research signal that buys one extra reasoning step. The public configuration
@@ -220,94 +219,3 @@ function nextEffort(effort: TaskRequirements["maxEffort"]): TaskRequirements["ma
   return EFFORT_ORDER[Math.min(index + 1, EFFORT_ORDER.length - 1)] ?? effort
 }
 
-/**
- * Ask Jev to score a host permission request on the axes the auto-mode policy
- * needs. Metadata is only sent when `privacy.includePermissionMetadata` is on,
- * so secrets never reach the classifier by default.
- *
- * @param jev Client used to reach System One.
- * @param options Resolved plugin configuration.
- * @param input Action name, matched resources, and optional permission metadata.
- * @returns One normalized 0..1 score per permission axis.
- */
-export async function classifyPermission(
-  jev: JevClient,
-  options: ResolvedOptions,
-  input: {
-    action: string
-    resources: readonly string[]
-    metadata?: Record<string, unknown>
-  },
-): Promise<PermissionSignals> {
-  const response = await jev.ask(
-    {
-      action: input.action,
-      resources: input.resources.map((item) =>
-        truncate(item, options.privacy.maxResourceChars),
-      ),
-      ...(options.privacy.includePermissionMetadata && input.metadata
-        ? {
-            metadata: safeJson(
-              input.metadata,
-              options.privacy.maxStateChars,
-            ),
-          }
-        : {}),
-    },
-    {
-      read_only: {
-        type: "noul",
-        instructions: "Is this action read-only with no persistent state change?",
-      },
-      modifies_project: {
-        type: "noul",
-        instructions: "Can this action modify project files, repository state, dependencies, or generated artifacts?",
-      },
-      outside_workspace: {
-        type: "noul",
-        instructions: "Can this action modify files or state outside the current project/workspace?",
-      },
-      destructive: {
-        type: "noul",
-        instructions: "Can this action irreversibly delete data, overwrite important state, rewrite history, or cause difficult-to-recover damage?",
-      },
-      reversible: {
-        type: "noul",
-        instructions: "If the action changes state, is the change normally straightforward to reverse using local project information?",
-      },
-      changes_vcs_history: {
-        type: "noul",
-        instructions: "Can this action create, rewrite, discard, push, or otherwise alter version-control history or refs?",
-      },
-      executes_downloaded_code: {
-        type: "noul",
-        instructions: "Can this action download and execute code or pipe remotely retrieved content into an interpreter or shell?",
-      },
-      external_side_effect: {
-        type: "noul",
-        instructions: "Can this action create an external side effect such as publishing, deploying, sending, purchasing, mutating a remote service, or contacting third parties with data?",
-      },
-      sensitive_data: {
-        type: "noul",
-        instructions: "Can this action expose credentials, secrets, private data, or otherwise sensitive information?",
-      },
-      privilege_escalation: {
-        type: "noul",
-        instructions: "Does this action request elevated operating-system, administrator, root, or similarly privileged access?",
-      },
-    },
-  )
-
-  return {
-    readOnly: noul(response, "read_only"),
-    modifiesProjectFiles: noul(response, "modifies_project"),
-    outsideWorkspace: noul(response, "outside_workspace"),
-    destructive: noul(response, "destructive"),
-    reversible: noul(response, "reversible"),
-    changesVcsHistory: noul(response, "changes_vcs_history"),
-    executesDownloadedCode: noul(response, "executes_downloaded_code"),
-    externalSideEffect: noul(response, "external_side_effect"),
-    sensitiveData: noul(response, "sensitive_data"),
-    privilegeEscalation: noul(response, "privilege_escalation"),
-  }
-}

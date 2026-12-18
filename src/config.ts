@@ -69,8 +69,6 @@ function listOr(value: unknown, fallback: readonly string[]): string[] {
  *
  * @param raw Untrusted options object handed over by OpenCode.
  * @returns The resolved configuration used by every other module.
- * @throws When `autoMode.thresholds.deny` is below `autoMode.thresholds.riskAsk`,
- * which would silently invert the permission escalation ladder.
  */
 export function resolveOptions(raw: unknown): ResolvedOptions {
   const source = record(raw) as PluginOptions & Record<string, unknown>
@@ -81,18 +79,12 @@ export function resolveOptions(raw: unknown): ResolvedOptions {
   const modelsQuota = record(models.quota)
   const modelsThresholds = record(models.thresholds)
   const agents = record(routing.agents)
-  const autoMode = record(source.autoMode)
-  const autoModeCommandRules = record(autoMode.commandRules)
-  const autoModeThresholds = record(autoMode.thresholds)
   const context = record(source.context)
   const contextEnabled = bool(context.enabled, true)
   const toolOutput = record(context.toolOutput)
   const capabilities = record(context.capabilities)
   const capabilitiesAlwaysInclude = record(capabilities.alwaysInclude)
   const privacy = record(source.privacy)
-
-  const onErrorValue = str(autoMode.onError, "ask")
-  const onError: "ask" | "preserve" = onErrorValue === "preserve" ? "preserve" : "ask"
 
   const resolved: ResolvedOptions = {
     debug: bool(source.debug, false),
@@ -135,23 +127,6 @@ export function resolveOptions(raw: unknown): ResolvedOptions {
         byDomain: stringMap(agents.byDomain),
       },
     },
-    autoMode: {
-      enabled: bool(autoMode.enabled, true),
-      onError,
-      commandRules: {
-        ask: stringList(autoModeCommandRules.ask),
-        deny: stringList(autoModeCommandRules.deny),
-      },
-      thresholds: {
-        autoAllow: num(autoModeThresholds.autoAllow, 0.80, 0, 1),
-        projectChange: num(autoModeThresholds.projectChange, 0.60, 0, 1),
-        reversibleAllow: num(autoModeThresholds.reversibleAllow, 0.88, 0, 1),
-        riskAsk: num(autoModeThresholds.riskAsk, 0.45, 0, 1),
-        deny: num(autoModeThresholds.deny, 0.65, 0, 1),
-      },
-      allowReversibleProjectChanges: bool(autoMode.allowReversibleProjectChanges, true),
-      denyHighRisk: bool(autoMode.denyHighRisk, false),
-    },
     context: {
       toolOutput: {
         enabled: contextEnabled && bool(toolOutput.enabled, true),
@@ -177,15 +152,7 @@ export function resolveOptions(raw: unknown): ResolvedOptions {
       maxStateChars: integer(privacy.maxStateChars, 24_000, 2_000, 200_000),
       maxPromptChars: integer(privacy.maxPromptChars, 8_000, 500, 50_000),
       maxEvidenceChars: integer(privacy.maxEvidenceChars, 12_000, 1_000, 100_000),
-      maxResourceChars: integer(privacy.maxResourceChars, 4_000, 500, 20_000),
-      includePermissionMetadata: bool(privacy.includePermissionMetadata, false),
     },
-  }
-
-  if (resolved.autoMode.thresholds.deny < resolved.autoMode.thresholds.riskAsk) {
-    throw new Error(
-      "opencode-classifier-plugin: autoMode.thresholds.deny must be >= autoMode.thresholds.riskAsk.",
-    )
   }
 
   return resolved

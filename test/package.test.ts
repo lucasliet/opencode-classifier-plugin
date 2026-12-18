@@ -172,10 +172,6 @@ test("opencode.example.json uses the 1.18 plugin tuple shape", async () => {
 
   const resolved = resolveOptions(options)
   assert.equal(resolved.routing.models.enabled, true)
-  assert.deepEqual(resolved.autoMode.commandRules, {
-    ask: ["git push *", "npm publish"],
-    deny: ["git push --force *"],
-  })
   assert.equal(resolved.context.toolOutput.maxBatches, 4)
   assert.equal(resolved.decision.model, "jev-1.13-free")
   assert.equal("integrationID" in resolved.decision, false)
@@ -210,6 +206,5 @@ test("opencode.example.jsonc uses the V2 plugins object shape", async () => {
 
   const resolved = resolveOptions(options)
   assert.equal(resolved.routing.models.enabled, true)
-  assert.equal(resolved.autoMode.enabled, true)
   assert.equal(resolved.decision.model, "jev-1.13-free")
 })
